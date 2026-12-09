@@ -56,3 +56,4 @@ eval/*.rows.json
 
 # 本地简历笔记（public 仓库不收录）
 docs/resume.md
+eval/l1_*.json
