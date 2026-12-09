@@ -20,12 +20,15 @@
 
 import argparse
 import json
+import os
+import time
 from pathlib import Path
 from app.retrieve import load_index, search
+from app import memory
 import re 
 from app.agent import chat
 
-QUESTIONS_PATH = Path("eval/questions.jsonl")
+QUESTIONS_PATH = [Path("eval/questions.jsonl"),Path("eval/questions_synth4.jsonl")]
 
 def _norm(s: str) -> str:
     s = (s or "").replace("**", "").replace("*", "")
@@ -42,24 +45,58 @@ def _keys_hit(q: dict, text: str) -> tuple[bool, str | None]:
             return True, k
     return False, None
 
+def calc_metrics(results: list[dict], k: int = 5) -> dict:
+    """计算 Recall@1, Recall@k, MRR。
 
+    k 必须跟随 --top-k：写死 5 会让 --top-k 20 的召回被静默截断在 5，
+    表格看起来"Recall@5 只有 79%"，其实那是 R@5 而不是 R@20。
+    """
+    if not results:
+        return {"Recall@1": 0.0, f"Recall@{k}": 0.0, "MRR": 0.0}
+        
+    n = len(results)
+    r1_count = 0
+    r5_count = 0
+    mrr_sum = 0.0
+    
+    for r in results:
+        rank = r["rank"]
+        if rank is not None:
+            if rank == 1:
+                r1_count += 1
+            if rank <= k:
+                r5_count += 1
+            mrr_sum += 1.0 / rank
+            
+    return {
+        "Recall@1": round(r1_count / n, 4),
+        f"Recall@{k}": round(r5_count / n, 4),
+        "MRR": round(mrr_sum / n, 4),
+    }
 
-def load_questions(path: Path = QUESTIONS_PATH) -> list[dict]:
+def load_questions(paths: list[Path] = QUESTIONS_PATH) -> list[dict]:
     """读题库。空行跳过。
 
     TODO(你): 实现。每行 json.loads，返回 list。
     """
     questions = []
-    with open(path,encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            questions.append(json.loads(line))
+    for path in paths:
+        if not path.exists():
+            print(f"[warn] 题库文件不存在，跳过: {path}")
+            continue
+        with open(path,encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                q = json.loads(line)
+                if q.get("excluded"):
+                    continue
+                questions.append(q)
     return questions
 
 
-def eval_retrieval(questions: list[dict], index_path: str, top_k: int = 5) -> list[dict]:
+def eval_retrieval(questions: list[dict], index_path: str, top_k: int = 5, use_rerank:bool = False) -> list[dict]:
     """L1：对每题跑一次检索，判断命中情况。
 
     对每题返回：
@@ -80,26 +117,34 @@ def eval_retrieval(questions: list[dict], index_path: str, top_k: int = 5) -> li
     vectors, chunks = load_index(Path(index_path))
     results = []
     for q in questions:
-        hits = search(q["question"], vectors, chunks, top_k)
+        # 得到 top-k 检索结果
+        hits = search(q["question"], vectors, chunks, top_k, use_cache=False,use_rerank=use_rerank)
+        # top-1 的基础统计
         top_chunk, top_score = hits[0] if hits else ({},0.0)
         top1 = top_chunk.get("chunk_id","")
         hit1_file = top_chunk.get("source") == q["expected_source"]
 
+        rank = None
         match_key = None
-        recall_k = False
-        for chunk, _ in hits:
+        for i, (chunk,_) in enumerate(hits):
             if chunk.get("source") != q["expected_source"]:
                 continue
-            hit, key = _keys_hit(q, chunk.get("text", ""))
-            if hit:
-                recall_k = True
-                match_key = key
-                break
+
+            if q.get("gold_snippet"):
+                if q["gold_snippet"] in chunk.get("text",""):
+                    rank = i + 1
+                    break
+            else:    
+                hit, key = _keys_hit(q, chunk.get("text", ""))
+                if hit:
+                    rank = i + 1
+                    match_key = key
+                    break
         results.append({
             "id": q["id"],
             "group": q.get("group", "?"),
             "hit1_file": hit1_file,
-            "recall_k": recall_k,
+            "rank": rank,
             "top1": top1,
             "top1_score": float(top_score),
             "match_key": match_key,
@@ -131,11 +176,18 @@ def eval_end_to_end(questions: list[dict], repeat: int = 1) -> list[dict]:
 
     TODO(你): 实现。
     """
+    # 会话 id 必须每次评测唯一：memory 已落 SQLite（data/app.db），
+    # 用固定 id 会让第二次评测"续用"上一次的对话，模型看到"同样的问题问过了"
+    # 就直接不检索、凭记忆作答（实测会凭空说"这是第四次"，并编造来源）。
+    run_tag = os.getenv("EVAL_RUN_TAG") or time.strftime("%Y%m%d-%H%M%S")
     results = []
     for q in questions:
         for i in range(repeat):
-            session_id = f"eval-{q['id']}-{i}"
+            session_id = f"eval-{run_tag}-{q['id']}-{i}"
+            memory.reset(session_id)          # 防御式清空，避免同名残留
+            t0 = time.perf_counter()
             result = chat(session_id, q["question"])
+            elapsed_ms = (time.perf_counter() - t0) * 1000
             answer = result.get("answer") or ""
             sources = result.get("sources")
             steps = result.get("steps")
@@ -144,9 +196,16 @@ def eval_end_to_end(questions: list[dict], repeat: int = 1) -> list[dict]:
             cited = _has_citation(answer, sources)
 
             actual = {s.get("source", "") for s in (sources or [])}
-            cited_names = set(re.findall(r"[A-Za-z0-9_\-]+\.md", answer))
+            cited_names = set(re.findall(r"[A-Za-z0-9_.\-]+\.md", answer))
             cited = bool(cited_names) or bool(re.search(r"\[\d+\]", answer))
-            hallucinated = bool(cited_names - actual)   # 引用了本轮没检索到的文件名
+            # 文件名可能含中文前缀（如 prompteng-...-文本概括-Summarizing.md），正则只截到 ASCII 尾巴，
+            # 因此只要尾巴是某个真实来源的后缀，就算命中，避免误报"虚构引用"。
+            hallucinated = any(not any(s == c or s.endswith(c) for s in actual) for c in cited_names)
+
+            # 本轮的检索上下文总量：来自 agent.py 在 tool step 上记的 result_chars
+            ctx_chars = sum(
+                s.get("result_chars", 0) for s in (steps or []) if isinstance(s, dict)
+            )
 
             results.append({
                 "id": q["id"],
@@ -154,7 +213,9 @@ def eval_end_to_end(questions: list[dict], repeat: int = 1) -> list[dict]:
                 "answer_ok": answer_ok,
                 "cited": cited,
                 "hallucinated_citation": hallucinated,
-                "steps": len(steps),
+                "steps": len(steps or []),
+                "ctx_chars": ctx_chars,
+                "elapsed_ms": round(elapsed_ms, 1),
                 "terminated_by": result.get("terminated_by", "unknown"),
                 # 记录本轮实际检索到的文件，事后才能判断"答对"是真检索到的还是凭参数知识
                 "sources": sorted({s.get("source", "") for s in (sources or [])}),
@@ -194,7 +255,7 @@ def report(results: list[dict], group: str | None = None) -> str:
         n = len(rows)
         if is_l1:
             h1 = sum(1 for r in rows if r["hit1_file"])
-            rc = sum(1 for r in rows if r["recall_k"])
+            rc = sum(1 for r in rows if r.get("rank") is not None)
             note = ("对照实验组（原始 2 篇）" if g == "v1"
                     else "新增语料可检索性，不计入提升幅度")
             lines.append(f"| {g} | {n} | {h1}/{n} ({100*h1/n:.0f}%) "
@@ -217,7 +278,7 @@ def report(results: list[dict], group: str | None = None) -> str:
                 continue
             lines.append(f"| {r['id']} | {r.get('group', '?')} | {r.get('top1', '')} "
                          f"| {'✓' if r['hit1_file'] else '✗'} "
-                         f"| {'✓' if r['recall_k'] else '✗'} | {r.get('match_key') or '-'} |")
+                         f"| {'✓' if r.get('rank') is not None else '✗'} | {r.get('match_key') or '-'} |")
     else:
         lines += ["| id | 答案命中 | 带引用 | 虚构引用 | 步数 |",
                   "| --- | --- | --- | --- | --- |"]
@@ -239,15 +300,36 @@ if __name__ == "__main__":
     ap.add_argument("--top-k", type=int, default=5)
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--out", default=None, help="结果 json 落盘路径")
+    ap.add_argument("--qs", default="eval/questions.jsonl,eval/questions_synth4.jsonl", help="逗号分隔的题库文件路径")
+    ap.add_argument("--rerank", action="store_true", help="开启 cross-encoder 精排")
     args = ap.parse_args()
 
-    qs = load_questions()
+    paths = [Path(p.strip()) for p in args.qs.split(",") if p.strip()]
+    qs = load_questions(paths)
     if args.layer == "l1":
-        rows = eval_retrieval(qs, args.index, args.top_k)
+        rows = eval_retrieval(qs, args.index, args.top_k, use_rerank=args.rerank)
     else:
         rows = eval_end_to_end(qs, args.repeat)
 
-    print(report(rows))
+    if args.layer == "l1":
+        print("\n### L1 评测结果 (Recall & MRR)\n")
+        print(f"| 数据集 | 题数 | Recall@1 | Recall@{args.top_k} | MRR |")
+        print("|---|---|---|---|---|")
+        
+        # 按 group 分组
+        for group_name in ["v1", "v2", "synth", "?"]:
+            group_rows = [r for r in rows if r.get("group") == group_name]
+            if not group_rows:
+                continue
+            
+            metrics = calc_metrics(group_rows, args.top_k)
+            print(f"| {group_name} | {len(group_rows)} | "
+                  f"{metrics['Recall@1']:.2%} | "
+                  f"{metrics[f'Recall@{args.top_k}']:.2%} | "
+                  f"{metrics['MRR']:.4f} |")
+        print("\n")
+
+    # print(report(rows))
     if args.out:
         Path(args.out).write_text(
             json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
