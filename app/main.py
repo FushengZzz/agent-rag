@@ -11,15 +11,23 @@
 """
 
 import uuid
-
+import time
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from app import memory
 from app.agent import chat
 from app.ingest import build_index
+from app import store
+from app import cache, obs
 
 app = FastAPI(title="agent-rag", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    store.init_db()
+    yield
 
 
 class AskRequest(BaseModel):
@@ -49,11 +57,26 @@ def ask(req: AskRequest):
     TODO(你): 实现。注意 chat() 返回的 dict 里有 answer/sources/steps/terminated_by，
               响应里只透出必要字段，别把整个 steps 返回给前端（太大）。
     """
+    rid = obs.new_request_id()
     # 拿/建 session_id 
     session_id = req.session_id or uuid.uuid4().hex
-
+    hit_before = cache.stats()["hit"]
+    t0 = time.perf_counter()
     # 调chat()
     result = chat(session_id, req.question)
+    total_ms = round((time.perf_counter() - t0) * 1000, 1)
+    steps = result.get("steps") or []
+
+    obs.log_event(
+        rid = rid,
+        session = session_id,
+        q_len = len(req.question),
+        steps=len(steps),
+        tools=sorted({s.get("tool") for s in steps if s.get("tool")}),
+        total_ms=total_ms,
+        terminated_by=result.get("terminated_by"),
+        cache_hit=cache.stats()["hit"] > hit_before,   # 用计数差判断本次是否命中
+    )
 
     # 组装响应
     return AskResponse(
@@ -84,8 +107,9 @@ def session_info(session_id: str):
 
     这个接口是给你自己排查问题用的，面试演示时也可以展示"记忆确实在工作"。
     """
-    sess = memory._sessions.get(session_id)
-    if sess is None:
+    sess = store.load_session(session_id)
+    # load_session 对不存在的会话返回空会话（而不是 None），所以判 404 要看内容
+    if not sess["messages"] and not sess["summary"]:
         raise HTTPException(status_code=404, detail="会话不存在")
     return {
         "summary": sess["summary"],

@@ -20,7 +20,7 @@
     }
 一轮 = 一条 user + 一条 assistant。
 """
-
+from app import store
 from app.llm import MODEL, get_client
 
 KEEP_TURNS = 3            # 保留原文的轮数
@@ -41,13 +41,6 @@ SUMMARY_PROMPT = """你在压缩一段多轮对话的历史记录。
 {transcript}
 """
 
-_sessions: dict[str, dict] = {}
-
-
-def _new_session() -> dict:
-    return {"summary": "", "messages": []}
-
-
 def get_context(session_id: str) -> list[dict]:
     """取出该会话要注入到 messages 里的历史。
 
@@ -60,11 +53,12 @@ def get_context(session_id: str) -> list[dict]:
 
     TODO(你): 实现。若 session_id 不存在，返回空列表。
     """
+    sess = store.load_session(session_id)
     content = []
-    if session_id in _sessions and _sessions[session_id]["summary"]:
-        content.append({"role": "system", "content": f"[对话摘要]{_sessions[session_id]['summary']}"})
-    if session_id in _sessions and _sessions[session_id]["messages"]:
-        content.extend(_sessions[session_id]["messages"])
+    if sess["summary"]:
+        content.append({"role": "system", "content": f"[对话摘要]{sess['summary']}"})
+    if sess["messages"]:
+        content.extend(sess["messages"])
     return content
 
 def add_turn(session_id: str, question: str, answer: str) -> None:
@@ -77,18 +71,21 @@ def add_turn(session_id: str, question: str, answer: str) -> None:
 
     TODO(你): 实现。注意轮数 = len(messages) // 2。
     """
-    if session_id not in _sessions:
-       _sessions[session_id] =  _new_session()
-    _sessions[session_id]["messages"].append({"role": "user", "content": question})
-    _sessions[session_id]["messages"].append({"role": "assistant", "content": answer})
-    if len(_sessions[session_id]["messages"])//2 > KEEP_TURNS:
+    sess = store.load_session(session_id)
+    sess["messages"].append({"role": "user", "content": question})
+    sess["messages"].append({"role": "assistant", "content": answer})
+    if len(sess["messages"])//2 > KEEP_TURNS:
         try:
-            _compress(session_id)
-        except Exception:
-            pass
+            _compress(sess)
+        except Exception as e:
+            # 压缩失败保持原样，不能让摘要失败把历史弄丢
+            print(f"[memory] 压缩失败，保留原历史：{type(e).__name__}: {e}")
+    # 每轮都必须落库。原来这行在 if 里面，导致前 3 轮（还没触发压缩时）全都不持久化，
+    # 表现就是 /sessions 一直显示 0 轮、重启后历史全丢。
+    store.save_session(session_id, sess["summary"], sess["messages"])
 
 
-def _compress(session_id: str) -> None:
+def _compress(sess: dict) -> None:
     """把最旧的对话压成摘要，只保留最近 KEEP_TURNS 轮原文。
 
     步骤：
@@ -102,8 +99,8 @@ def _compress(session_id: str) -> None:
 
     TODO(你): 实现。压缩失败时务必保住原 messages。
     """
-    compress = _sessions[session_id]["messages"][:-KEEP_TURNS*2]
-    recent = _sessions[session_id]["messages"][-KEEP_TURNS*2:]
+    compress = sess["messages"][:-KEEP_TURNS*2]
+    recent = sess["messages"][-KEEP_TURNS*2:]
     transcript = ""
     for message in compress:
         if message["role"] == "user":
@@ -111,7 +108,7 @@ def _compress(session_id: str) -> None:
         if message["role"] == "assistant":
             transcript += f"助手: {message['content']}\n"
     client = get_client()
-    prompt = SUMMARY_PROMPT.format(limit = SUMMARY_MAX_CHARS, old_summary = _sessions[session_id]["summary"], transcript = transcript)
+    prompt = SUMMARY_PROMPT.format(limit = SUMMARY_MAX_CHARS, old_summary = sess["summary"], transcript = transcript)
     try:
         resp = client.chat.completions.create(
                     model=MODEL, messages=[{"role": "user", "content": prompt}],
@@ -123,18 +120,17 @@ def _compress(session_id: str) -> None:
         print(f"[memory] 摘要失败，保留原历史：{type(e).__name__}: {e}")
         return
     content = resp.choices[0].message.content
-    _sessions[session_id]["summary"] = content
-    _sessions[session_id]["messages"] = recent
+    sess["summary"] = content
+    sess["messages"] = recent
 
 
 
 def reset(session_id: str | None = None) -> None:
     """清空会话。session_id 为 None 时清空全部。测试用。"""
     if session_id is None:
-        _sessions.clear()
+        store.clear_all()
     else:
-        _sessions.pop(session_id, None)
-
+        store.delete_session(session_id)
 
 if __name__ == "__main__":
     # 造 5 轮对话，观察压缩前后的 messages 条数和摘要内容
@@ -149,12 +145,12 @@ if __name__ == "__main__":
     ]
     for i, q in enumerate(questions):
         add_turn(sid, q, f"（第{i + 1}轮的回答占位）")
-        s = _sessions[sid]
+        s = store.load_session(sid)
         print(f"第{i + 1}轮后：messages={len(s['messages'])} 条，"
               f"summary={len(s['summary'])} 字")
 
     print("---- 摘要 ----")
-    print(_sessions[sid]["summary"])
+    print(s["summary"])
     print("---- 注入给 agent 的历史 ----")
     for m in get_context(sid):
         print(m["role"], ":", m["content"][:60])
