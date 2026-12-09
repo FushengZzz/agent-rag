@@ -7,4 +7,10 @@ uvicorn[standard]
 # 本地 embedding（DeepSeek 无 embedding 接口，故走本地 BGE）
 sentence-transformers
 
-# W2 起按需追加：rank_bm25, pypdf, chromadb / pgvector
+# 混合检索（P2）：中文 2-gram BM25，纯 Python 无服务
+rank_bm25==0.2.2
+
+# 向量库（P3）：选它是为了 metadata filter / 增量 upsert / 持久化，不是为了性能
+chromadb==1.5.9
+
+# 后续可选：pypdf（接 PDF）, pgvector（要起服务，本项目不做）

@@ -5,11 +5,13 @@
 跑法（ingest 成功后再跑）：
     .venv/Scripts/python.exe -m app.retrieve
 """
+import copy
 import json
 from pathlib import Path
-
+from app import cache
 import numpy as np
 from app.embedding import encode_query
+from app.rerank import rerank, RECALL_N
 INDEX_PATH = Path("data/index.npz")
 CHUNKS_PATH = Path("data/chunks.jsonl")
 
@@ -46,7 +48,7 @@ def load_index(
     )
     return vectors,chunks
 
-def search(query: str, vectors: np.ndarray, chunks: list[dict], k: int = 5) -> list[tuple[dict, float]]:
+def search(query: str, vectors: np.ndarray, chunks: list[dict], k: int = 5,*,use_cache:bool = True,index_path: Path = INDEX_PATH, use_rerank: bool = False, rerank_threshold: float | None = None) -> list[tuple[dict, float]]:
     """给问题，返回 k 个最相关的块及其分数。
 
     步骤：
@@ -54,13 +56,48 @@ def search(query: str, vectors: np.ndarray, chunks: list[dict], k: int = 5) -> l
       2. 余弦相似度：因为都已归一化，所以 scores = vectors @ query_vec
       3. 取分数最高的 k 个下标（np.argsort 是升序，注意方向）
       4. 返回 [(chunk_dict, float(score)), ...]，按分数从高到低
+
+    rerank_threshold：条件精排。向量 top-1 分数 >= 阈值时**跳过精排**，直接用向量 top-k。
+      阈值来自 eval/scan_threshold.py 在 72 题合成集上的扫描：T=0.70 时跳过 34.7% 的查询，
+      R@1 与全量精排无显著差异（差 1 题，属噪声），估算平均延迟 1480ms → 969ms。
+      传 None 表示总是精排。
     """
     if not query.strip() or len(chunks) == 0:
         return []
+    key = None
+    if use_cache:
+        version = cache.index_version(index_path)
+        key = cache.make_key(query, k, version) + (use_rerank, rerank_threshold)
+        hit = cache.get(key)
+        if hit is not None:
+            return copy.deepcopy(hit)
+        
+    # 向量召回
     q_vec = encode_query(query)
     scores = vectors @ q_vec
-    top_idx = np.argsort(-scores)[:k]
-    return [(chunks[i], float(scores[i])) for i in top_idx]
+
+    # 先召回 N 条（如果开启 Rerank）或者直接拿 K 条（如果不开启）
+    recall_k = RECALL_N if use_rerank else k
+    recall_k = min(recall_k, len(chunks))
+    top_idx = np.argsort(-scores)[:recall_k]
+
+    # 组装初始结果
+    candidates = [(chunks[i], float(scores[i])) for i in top_idx]
+
+    # 条件精排：向量已经很自信时不必再花 ~1.2s 精排
+    if use_rerank:
+        confident = (
+            rerank_threshold is not None
+            and bool(candidates)
+            and candidates[0][1] >= rerank_threshold
+        )
+        result = candidates[:k] if confident else rerank(query, candidates, top_k=k)
+    else:
+        result = candidates
+        
+    if key is not None:
+        cache.put(key, copy.deepcopy(result))
+    return result
 
 if __name__ == "__main__":
     vectors, chunks = load_index()

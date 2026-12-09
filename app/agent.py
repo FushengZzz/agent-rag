@@ -11,6 +11,7 @@
 """
 
 import json
+import os
 from app import memory
 from app.tools.registry import TOOL_SCHEMAS, dispatch
 from app.llm import MODEL, get_client
@@ -18,15 +19,46 @@ from app.llm import MODEL, get_client
 
 MAX_STEPS = 5
 
+# 条件重试：只在首轮检索"低置信"时，允许模型换 query 再查一次（默认关，AGENT_RETRY=1 开启）
+RETRY_ENABLED = os.getenv("AGENT_RETRY", "0") == "1"
+MAX_EXTRA_SEARCH = int(os.getenv("AGENT_MAX_EXTRA_SEARCH", "1"))
+# 实测：只有"实体覆盖"这个信号真正救回题目（top1/margin 触发率高但收益为零），故默认只用它
+RETRY_TOP1 = float(os.getenv("AGENT_RETRY_TOP1", "0"))
+RETRY_MARGIN = float(os.getenv("AGENT_RETRY_MARGIN", "0"))
+RETRY_ENTITY_COV = float(os.getenv("AGENT_RETRY_ENTITY_COV", "0.5"))
+
+
+def needs_retry(q: dict) -> bool:
+    """低置信判定：任一条件满足即认为首轮检索跑偏。"""
+    if q.get("n", 99) < 3:
+        return True
+    if q.get("top1", 1.0) < RETRY_TOP1:
+        return True
+    if q.get("margin", 1.0) < RETRY_MARGIN:
+        return True
+    return q.get("entity_cov", 1.0) < RETRY_ENTITY_COV
+
 SYSTEM_PROMPT = """你是一个文档问答助手，只能依据工具检索到的内容回答。
 
 规则：
 1. 先判断是否需要查资料。涉及文档内容的问题，必须先调用 search_docs。
-2. 拿到检索结果后，只用结果里的内容作答，并标注来源文件名。
-3. 检索结果不包含答案时，直接说"文档里没有找到相关依据"，不要凭常识编造。
-4. 同一个工具和参数不要重复调用；连续两次结果一样说明方向错了，换个说法或直接回答。
-5. 回答简洁，不超过 200 字。
-6. 只能为本轮工具返回的内容标注文件名来源。
+   第一次检索的 query 只做最小改写：口语化或指代不清时才替换主语；核心实体已在问句里就原样保留。
+   例：
+     输入：RRF 原理是什么？
+     输出：RRF 的原理
+     不要输出：RRF 排序融合的原理
+     输入：它有哪些限制？
+     输出：图像理解接口有哪些限制
+   这条限制只针对第一次检索；之后的检索可以自由换说法、扩写或拆解。
+2. 如果根据query的检索结果较差，与问题无关或没有给出问题要的具体值、函数名、参数名或示例，
+   就先写一句你预期的答案（带上具体值或代码形态等），用这句话再检索一次。
+   注意这句话只是用来找证据的猜测，答案要以检索结果为准。
+   若猜测也无法检索相关内容，则改回问题里的关键词再查，或直接说找不到。每题最多这样猜一次。
+3. 拿到检索结果后，只用结果里的内容作答，并标注来源文件名。
+4. 检索结果不包含答案时，直接说"文档里没有找到相关依据"，不要凭常识编造。
+5. 同一个工具和参数不要重复调用；连续两次结果一样说明方向错了，换个说法或直接回答。
+6. 回答简洁，不超过 200 字。
+7. 只能为本轮工具返回的内容标注文件名来源。
    如果答案来自之前的对话记忆，就写"根据之前的对话"，绝对不要标注文档名。
    没有本轮检索结果时，宁可说"需要再查一下"。"""
 
@@ -87,6 +119,7 @@ def run_agent(question: str, history: list[dict] | None = None) -> dict:
     sources = []
     seen = set()
     last_top_ids = None
+    extra_used = 0
     for step in range(MAX_STEPS):
         try:
             resp = client.chat.completions.create(
@@ -102,6 +135,7 @@ def run_agent(question: str, history: list[dict] | None = None) -> dict:
             # content 可能是 None（比如输出被 max_tokens 截断），兜一下再返回
             return {"answer": msg.content or "（模型未返回内容）", "steps": steps, "sources": merge_sources(sources), "terminated_by": "final"}
         messages.append(msg)
+        pending_hint = None          # 本轮若有低置信检索，等所有 tool 结果都写回后再追加提示
         for tc in msg.tool_calls:
             try:
                 args = json.loads(tc.function.arguments)
@@ -122,8 +156,25 @@ def run_agent(question: str, history: list[dict] | None = None) -> dict:
                 sources.extend(result.sources)
                 new = {s["chunk_id"] for s in result.sources} - before
                 result.content += f"\n本次检索新增 {len(new)} 条文本，其余与之前重复，请自行决定是否继续检索"
-            steps.append({"tool": tc.function.name, "args": args, "result": result.content[:200]})
+            steps.append({"tool": tc.function.name, "args": args, "result": result.content[:200],
+                          "result_chars": len(result.content), "quality": result.quality})
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": result.content})
+
+            # 条件重试：低置信 + 还有预算 → 记录提示，等本轮 tool 结果写完后追加
+            if (RETRY_ENABLED and tc.function.name == "search_docs"
+                    and result.quality and extra_used < MAX_EXTRA_SEARCH
+                    and needs_retry(result.quality)):
+                extra_used += 1
+                q = result.quality
+                pending_hint = (
+                    f"首轮检索置信度低（top1={q['top1']:.2f}，top1-top2={q['margin']:.2f}，"
+                    f"型号/术语覆盖={q['entity_cov']:.0%}）。请换一个说法再检索一次：补全型号全称、"
+                    "换同义术语或去掉疑问词（检索几次由你判断，不要重复相同 query）。"
+                )
+                steps.append({"type": "retry_hint", "quality": q})
+
+        if pending_hint:
+            messages.append({"role": "system", "content": pending_hint})
     messages.append({"role": "system", "content": "已到达步数上限，请只基于以上获得的信息直接回答；如果信息不足以回答，明确说明还缺少什么，不要再请求调用工具。"})
     try:
         final = client.chat.completions.create(
