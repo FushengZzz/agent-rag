@@ -32,3 +32,27 @@ eval/result_*.json
 eval/clean_corpus.py
 eval/corpus_audit.py
 eval/final_metrics.py
+# 中间语料与构建产物（可重建，不入库）
+data/append-raw*/
+data/append-v2/
+data/append-v*-cand/
+data/append-dedup-excluded/
+data/chroma/
+data/*.pkl
+data/*.bak
+data/app.db
+
+# 运行日志与评测输出（可重跑）
+logs/
+eval/archive/
+eval/l2_*.json
+eval/pr_*.json
+eval/pv*.json
+eval/ds_*.json
+eval/ne_*.json
+eval/ceiling*.json
+eval/baseline_regress.json
+eval/*.rows.json
+
+# 本地简历笔记（public 仓库不收录）
+docs/resume.md
